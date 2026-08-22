@@ -210,6 +210,8 @@ struct tps43_config {
     bool swipes;
     bool three_finger_swipe;
     int16_t three_finger_swipe_throttle_ms;
+    bool tap_drag;
+    int16_t tap_drag_timeout_ms;
     bool invert_x;
     bool invert_y;
     bool switch_xy;
@@ -272,6 +274,12 @@ struct tps43_drv_data {
     bool suspended;
     bool touching;
     int64_t last_three_finger_swipe_ms;
+
+    /* Mac-style tap-drag: timestamp of the last completed single tap, and
+     * whether the touch currently on the pad is holding the button down as
+     * the second half of a double-tap. */
+    int64_t last_single_tap_ms;
+    bool tap_drag_active;
 };
 
 int tps43_set_sleep(const struct device *dev, bool sleep);

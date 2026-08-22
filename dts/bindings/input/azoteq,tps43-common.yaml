@@ -148,6 +148,27 @@ properties:
       update while 3 fingers are down, so a single continuous swipe motion can otherwise
       fire the gesture many times in a row. Set to 0 to disable throttling.
 
+  tap-drag:
+    type: boolean
+    required: false
+    description: >
+      Enable macOS-style tap-drag. After a single tap, if a new touch starts
+      within `tap-drag-timeout-ms`, the left button is held down for as long
+      as that second touch lasts, instead of being reported as another tap.
+      Lifting quickly without moving still reads as the second click of a
+      double-click on the host, so double-click-to-open keeps working; moving
+      while still down is a drag. Requires `single-tap`.
+
+  tap-drag-timeout-ms:
+    type: int
+    required: false
+    default: 300
+    description: >
+      Maximum time in milliseconds between the end of a single tap and the
+      start of the next touch for that touch to be treated as a tap-drag.
+      Longer values are more forgiving but make an unrelated touch shortly
+      after a tap more likely to latch the button.
+
   switch-xy:
     type: boolean
     required: false

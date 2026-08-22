@@ -426,10 +426,38 @@ static void tps43_work_handler(struct k_work *work) {
     int16_t rel_y = (int16_t)((touch_data[7] << 8) | touch_data[8]);
 
     bool is_touching = (num_fingers > 0);
+    /* True only for the report in which a tap-drag was released, so the
+     * SINGLE_TAP that the chip raises on that same lift is not also sent as a
+     * click (which would turn the drag into an extra click on the host). */
+    bool tap_drag_released = false;
+
     if (is_touching != drv_data->touching) {
         drv_data->touching = is_touching;
         LOG_INF("Touch state changed: %s", is_touching ? "down" : "up");
         input_report_key(dev, INPUT_BTN_TOUCH, is_touching ? 1 : 0, true, K_FOREVER);
+
+        if (config->tap_drag) {
+            if (is_touching) {
+                /* Second contact of a double-tap: hold the button down for as
+                 * long as the finger stays on the pad. A quick, stationary
+                 * lift still reaches the host as press+release right after the
+                 * first tap's click - i.e. a normal double-click - while
+                 * moving before lifting is a drag. The host decides which. */
+                int64_t now = k_uptime_get();
+                if (drv_data->last_single_tap_ms != 0 &&
+                    (now - drv_data->last_single_tap_ms) <= config->tap_drag_timeout_ms) {
+                    LOG_INF("Tap-drag armed - HOLD LEFT BUTTON");
+                    drv_data->tap_drag_active = true;
+                    drv_data->last_single_tap_ms = 0;
+                    input_report_key(dev, INPUT_BTN_0, 1, true, K_FOREVER);
+                }
+            } else if (drv_data->tap_drag_active) {
+                LOG_INF("Tap-drag end - RELEASE LEFT BUTTON");
+                drv_data->tap_drag_active = false;
+                tap_drag_released = true;
+                input_report_key(dev, INPUT_BTN_0, 0, true, K_FOREVER);
+            }
+        }
     }
 
     if (gestures_events[0] != 0 || gestures_events[1] != 0) {
@@ -437,9 +465,18 @@ static void tps43_work_handler(struct k_work *work) {
         LOG_INF("Gestures: Single=0x%02X, Multi=0x%02X", gestures_events[0], gestures_events[1]);
 
         if (gestures_events[0] & TPS43_SINGLE_TAP) {
-            LOG_INF("Single tap → LEFT BUTTON");
-            input_report_key(dev, INPUT_BTN_0, 1, true, K_FOREVER);
-            input_report_key(dev, INPUT_BTN_0, 0, true, K_FOREVER);
+            if (config->tap_drag && (drv_data->tap_drag_active || tap_drag_released)) {
+                /* Already delivered as the held press/release above. */
+                LOG_INF("Single tap suppressed (was a tap-drag)");
+            } else {
+                LOG_INF("Single tap → LEFT BUTTON");
+                input_report_key(dev, INPUT_BTN_0, 1, true, K_FOREVER);
+                input_report_key(dev, INPUT_BTN_0, 0, true, K_FOREVER);
+                if (config->tap_drag) {
+                    /* Opens the window in which a new touch becomes a drag. */
+                    drv_data->last_single_tap_ms = k_uptime_get();
+                }
+            }
         }
         if (gestures_events[0] & (TPS43_SWIPE_UP | TPS43_SWIPE_DOWN | TPS43_SWIPE_LEFT | TPS43_SWIPE_RIGHT)) {
             LOG_INF("Single finger swipe");
@@ -450,7 +487,8 @@ static void tps43_work_handler(struct k_work *work) {
             input_report_key(dev, INPUT_BTN_1, 1, true, K_FOREVER);
             input_report_key(dev, INPUT_BTN_1, 0, true, K_FOREVER);
         }
-        if ((gestures_events[0] & TPS43_PRESS_AND_HOLD) && (!(is_drag_active))) {
+        if ((gestures_events[0] & TPS43_PRESS_AND_HOLD) && (!(is_drag_active)) &&
+            (!(drv_data->tap_drag_active))) {
             LOG_INF("Press and hold detected - DRAG (HOLD LEFT BUTTON)");
             // set internal drag flag and press left mouse button
             is_drag_active = true;
@@ -1448,6 +1486,8 @@ static int tps43_init(const struct device *dev) {
         .swipes = DT_INST_PROP(inst, swipes),                                                        \
         .three_finger_swipe = DT_INST_PROP(inst, three_finger_swipe),                                \
         .three_finger_swipe_throttle_ms = DT_INST_PROP_OR(inst, three_finger_swipe_throttle_ms, 300),\
+        .tap_drag = DT_INST_PROP(inst, tap_drag),                                                    \
+        .tap_drag_timeout_ms = DT_INST_PROP_OR(inst, tap_drag_timeout_ms, 300),                      \
         .invert_x = DT_INST_PROP(inst, invert_x),                                                    \
         .invert_y = DT_INST_PROP(inst, invert_y),                                                    \
         .switch_xy = DT_INST_PROP(inst, switch_xy),                                                  \
