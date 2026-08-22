@@ -276,6 +276,16 @@ static int tps43_set_suspend_internal(const struct device *dev, bool suspend, bo
     }
 
     if (suspend) {
+        /* Never suspend holding the mouse button. A deferred tap release or a
+         * tap-drag in flight would otherwise be stranded down and broadcast
+         * held until power-off - the failure mode from Learnings L-003. */
+        if (drv_data->pending_click || drv_data->tap_drag_active) {
+            LOG_INF("Releasing held tap-drag button before suspend");
+            k_work_cancel_delayable(&drv_data->tap_timer);
+            drv_data->pending_click = false;
+            drv_data->tap_drag_active = false;
+            input_report_key(dev, INPUT_BTN_0, 0, true, K_FOREVER);
+        }
         control_reg |= TPS43_SUSPEND;
         LOG_INF("Entering suspend (low power consumption)");
     } else {
@@ -310,6 +320,24 @@ done:
         k_sem_give(&drv_data->lock);
     }
     return ret;
+}
+
+/**
+ * Fires when a tap's deferred-release window expires with no second touch:
+ * the tap was just a click, so let go of the button now.
+ */
+static void tps43_tap_timer_handler(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct tps43_drv_data *drv_data = CONTAINER_OF(dwork, struct tps43_drv_data, tap_timer);
+    const struct device *dev = drv_data->dev;
+
+    k_sem_take(&drv_data->lock, K_FOREVER);
+    if (drv_data->pending_click) {
+        LOG_INF("Tap window expired - RELEASE LEFT BUTTON (plain click)");
+        drv_data->pending_click = false;
+        input_report_key(dev, INPUT_BTN_0, 0, true, K_FOREVER);
+    }
+    k_sem_give(&drv_data->lock);
 }
 
 /** Common swipe handling for 1 and 3 finger variants */
@@ -437,30 +465,43 @@ static void tps43_work_handler(struct k_work *work) {
         input_report_key(dev, INPUT_BTN_TOUCH, is_touching ? 1 : 0, true, K_FOREVER);
 
         if (config->tap_drag) {
-            if (is_touching && num_fingers == 1) {
-                /* Second contact of a double-tap: hold the button down for as
-                 * long as the finger stays on the pad. A quick, stationary
-                 * lift still reaches the host as press+release right after the
-                 * first tap's click - i.e. a normal double-click - while
-                 * moving before lifting is a drag. The host decides which.
-                 *
-                 * ONE finger only. Arming on any contact meant that putting
-                 * two or three fingers down shortly after a tap latched the
-                 * button for the whole of a scroll, pinch or three-finger
-                 * swipe - the button stayed held until every finger lifted. */
-                int64_t now = k_uptime_get();
-                if (drv_data->last_single_tap_ms != 0 &&
-                    (now - drv_data->last_single_tap_ms) <= config->tap_drag_timeout_ms) {
-                    LOG_INF("Tap-drag armed - HOLD LEFT BUTTON");
+            if (is_touching) {
+                if (drv_data->pending_click && num_fingers == 1) {
+                    /* A single finger returned inside the window: this is the
+                     * second half of a tap-drag. The button from tap 1 is
+                     * still down, so simply keep it down - no second press is
+                     * emitted, which is precisely why the host sees an
+                     * ordinary press-and-drag rather than a double-click. */
+                    k_work_cancel_delayable(&drv_data->tap_timer);
+                    LOG_INF("Tap-drag continues the held press");
+                    drv_data->pending_click = false;
                     drv_data->tap_drag_active = true;
-                    drv_data->last_single_tap_ms = 0;
-                    input_report_key(dev, INPUT_BTN_0, 1, true, K_FOREVER);
+                    drv_data->tap_drag_moved = false;
+                } else if (drv_data->pending_click) {
+                    /* Two or more fingers landed instead - a scroll, pinch or
+                     * swipe is starting. Close the click out now so the
+                     * gesture does not run with the button held. */
+                    k_work_cancel_delayable(&drv_data->tap_timer);
+                    LOG_INF("Multi-finger contact - closing the pending click");
+                    drv_data->pending_click = false;
+                    input_report_key(dev, INPUT_BTN_0, 0, true, K_FOREVER);
                 }
             } else if (drv_data->tap_drag_active) {
-                LOG_INF("Tap-drag end - RELEASE LEFT BUTTON");
+                bool moved = drv_data->tap_drag_moved;
                 drv_data->tap_drag_active = false;
                 tap_drag_released = true;
                 input_report_key(dev, INPUT_BTN_0, 0, true, K_FOREVER);
+                if (moved) {
+                    LOG_INF("Tap-drag end - was a DRAG");
+                } else {
+                    /* The finger came back but never moved, so the user meant
+                     * a double-tap. Only one click has reached the host so
+                     * far; add the second so double-click-to-open still
+                     * works. */
+                    LOG_INF("Tap-drag end - was a DOUBLE-TAP, emitting 2nd click");
+                    input_report_key(dev, INPUT_BTN_0, 1, true, K_FOREVER);
+                    input_report_key(dev, INPUT_BTN_0, 0, true, K_FOREVER);
+                }
             }
         }
     }
@@ -471,16 +512,24 @@ static void tps43_work_handler(struct k_work *work) {
 
         if (gestures_events[0] & TPS43_SINGLE_TAP) {
             if (config->tap_drag && (drv_data->tap_drag_active || tap_drag_released)) {
-                /* Already delivered as the held press/release above. */
-                LOG_INF("Single tap suppressed (was a tap-drag)");
+                /* Already delivered by the tap-drag path above. */
+                LOG_INF("Single tap suppressed (handled as tap-drag)");
+            } else if (config->tap_drag) {
+                /* Press now, release later. Deferring only the release keeps
+                 * the press instant for the host while leaving room for a
+                 * second touch to turn it into a drag. */
+                if (!drv_data->pending_click) {
+                    LOG_INF("Single tap → PRESS (release deferred %dms)",
+                            config->tap_drag_timeout_ms);
+                    drv_data->pending_click = true;
+                    input_report_key(dev, INPUT_BTN_0, 1, true, K_FOREVER);
+                    k_work_reschedule(&drv_data->tap_timer,
+                                      K_MSEC(config->tap_drag_timeout_ms));
+                }
             } else {
                 LOG_INF("Single tap → LEFT BUTTON");
                 input_report_key(dev, INPUT_BTN_0, 1, true, K_FOREVER);
                 input_report_key(dev, INPUT_BTN_0, 0, true, K_FOREVER);
-                if (config->tap_drag) {
-                    /* Opens the window in which a new touch becomes a drag. */
-                    drv_data->last_single_tap_ms = k_uptime_get();
-                }
             }
         }
         if (gestures_events[0] & (TPS43_SWIPE_UP | TPS43_SWIPE_DOWN | TPS43_SWIPE_LEFT | TPS43_SWIPE_RIGHT)) {
@@ -549,6 +598,10 @@ static void tps43_work_handler(struct k_work *work) {
             is_zoom_active = false;
         } else {
             // Normal cursor movement
+            if (drv_data->tap_drag_active) {
+                /* Movement is what separates a drag from a double-tap. */
+                drv_data->tap_drag_moved = true;
+            }
             if (rel_x != 0 ) {
                 int32_t scaled_x = ((int32_t)rel_x * config->sensitivity) / 100;
                 rel_x = (int16_t)CLAMP(scaled_x, INT16_MIN, INT16_MAX);
@@ -1463,6 +1516,7 @@ static int tps43_init(const struct device *dev) {
     k_sem_init(&drv_data->lock, 1, 1);
 
     k_work_init(&drv_data->work, tps43_work_handler);
+    k_work_init_delayable(&drv_data->tap_timer, tps43_tap_timer_handler);
 
     tps43_dump_registers(dev);
 

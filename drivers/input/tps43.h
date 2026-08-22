@@ -275,11 +275,20 @@ struct tps43_drv_data {
     bool touching;
     int64_t last_three_finger_swipe_ms;
 
-    /* Mac-style tap-drag: timestamp of the last completed single tap, and
-     * whether the touch currently on the pad is holding the button down as
-     * the second half of a double-tap. */
-    int64_t last_single_tap_ms;
+    /* Mac-style tap-drag. A tap's button-press is emitted immediately but its
+     * RELEASE is deferred by tap_drag_timeout_ms, so that a second touch
+     * arriving inside that window continues the same press instead of
+     * starting a second click. That is what keeps a drag free of the
+     * "double-click" label the host would otherwise attach to it.
+     *  - pending_click:   tap 1 is pressed and waiting for the window
+     *  - tap_drag_active: a second touch is holding that press down
+     *  - tap_drag_moved:  the pad moved during that second touch, i.e. it is
+     *                     a drag rather than a double-tap
+     */
+    bool pending_click;
     bool tap_drag_active;
+    bool tap_drag_moved;
+    struct k_work_delayable tap_timer;
 };
 
 int tps43_set_sleep(const struct device *dev, bool sleep);
