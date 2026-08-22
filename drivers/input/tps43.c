@@ -437,12 +437,17 @@ static void tps43_work_handler(struct k_work *work) {
         input_report_key(dev, INPUT_BTN_TOUCH, is_touching ? 1 : 0, true, K_FOREVER);
 
         if (config->tap_drag) {
-            if (is_touching) {
+            if (is_touching && num_fingers == 1) {
                 /* Second contact of a double-tap: hold the button down for as
                  * long as the finger stays on the pad. A quick, stationary
                  * lift still reaches the host as press+release right after the
                  * first tap's click - i.e. a normal double-click - while
-                 * moving before lifting is a drag. The host decides which. */
+                 * moving before lifting is a drag. The host decides which.
+                 *
+                 * ONE finger only. Arming on any contact meant that putting
+                 * two or three fingers down shortly after a tap latched the
+                 * button for the whole of a scroll, pinch or three-finger
+                 * swipe - the button stayed held until every finger lifted. */
                 int64_t now = k_uptime_get();
                 if (drv_data->last_single_tap_ms != 0 &&
                     (now - drv_data->last_single_tap_ms) <= config->tap_drag_timeout_ms) {
